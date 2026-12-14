@@ -15,8 +15,7 @@ final class VoiceCommands: ObservableObject {
     private var renewal: DispatchWorkItem?
     private var boundary = VoiceUtteranceBoundary()
     private var awaitingFinal = false
-    private var latestTranscript = ""
-    private var immediateCommandWorkItem: DispatchWorkItem?
+    private var transcript = VoiceTranscript()
     private var completionFallback: DispatchWorkItem?
     private var audioBuffersReceived = 0
     private var loggedUnsupportedAudio = false
@@ -123,7 +122,7 @@ final class VoiceCommands: ObservableObject {
                 let fallback = DispatchWorkItem { [weak self] in
                     guard let self, self.enabled, self.awaitingFinal,
                           self.generation == currentGeneration else { return }
-                    self.completeUtterance(isFinal: false, transcript: self.latestTranscript, source: "partial-fallback")
+                    self.completeUtterance(isFinal: false)
                 }
                 self.completionFallback = fallback
                 self.queue.asyncAfter(deadline: .now() + 0.5, execute: fallback)
@@ -222,88 +221,20 @@ final class VoiceCommands: ObservableObject {
                 if let result {
                     let text = result.bestTranscription.formattedString
                     VoiceCommandDebug.log("\(result.isFinal ? "Final" : "Partial") transcript: \(text)")
-                    if text != self.latestTranscript && !self.awaitingFinal {
+                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       text != self.transcript.latestPartial && !self.awaitingFinal {
                         self.boundary.heardTranscript(at: ProcessInfo.processInfo.systemUptime)
                     }
-                    let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-
                     if result.isFinal {
-                        self.immediateCommandWorkItem?.cancel()
-                        self.immediateCommandWorkItem = nil
-
-                        let selectedTranscript = trimmedText.isEmpty ? self.latestTranscript : text
-                        let source = trimmedText.isEmpty ? "partial-fallback" : "final"
-
-                        self.latestTranscript = selectedTranscript
-                        self.completeUtterance(
-                            isFinal: true,
-                            transcript: selectedTranscript,
-                            source: source
-                        )
+                        self.completeUtterance(isFinal: true, finalTranscript: text)
                         return
                     }
-
-                    if !trimmedText.isEmpty {
-                        self.latestTranscript = text
-
-                        self.immediateCommandWorkItem?.cancel()
-                        self.immediateCommandWorkItem = nil
-
-                        if let partialCommand = VoiceCommand.parse(trimmedText) {
-                            let isImmediate: Bool
-
-                            switch partialCommand {
-                            case .start(let seconds):
-                                isImmediate = seconds == 0
-                            case .stop, .pause, .resume:
-                                isImmediate = true
-                            }
-
-                            if isImmediate {
-                                let currentGeneration = self.generation
-                                let expectedTranscript = trimmedText
-
-                                let work = DispatchWorkItem { [weak self] in
-                                    guard let self,
-                                          self.enabled,
-                                          !self.awaitingFinal,
-                                          self.generation == currentGeneration else {
-                                        return
-                                    }
-
-                                    let currentTranscript = self.latestTranscript
-                                        .trimmingCharacters(in: .whitespacesAndNewlines)
-
-                                    guard currentTranscript == expectedTranscript,
-                                          VoiceCommand.parse(currentTranscript) == partialCommand else {
-                                        return
-                                    }
-
-                                    VoiceCommandDebug.log(
-                                        "Immediate command confirmed from partial transcript: \(currentTranscript)"
-                                    )
-
-                                    self.completeUtterance(
-                                        isFinal: true,
-                                        transcript: currentTranscript,
-                                        source: "partial-immediate"
-                                    )
-                                }
-
-                                self.immediateCommandWorkItem = work
-
-                                self.queue.asyncAfter(
-                                    deadline: .now() + 0.35,
-                                    execute: work
-                                )
-                            }
-                        }
-                    }
+                    self.transcript.retainPartial(text)
                 }
                 if let error {
                     VoiceCommandDebug.log("Recognition error: \(error.localizedDescription)")
                     if self.awaitingFinal {
-                        self.completeUtterance(isFinal: false, transcript: self.latestTranscript, source: "partial-fallback")
+                        self.completeUtterance(isFinal: false)
                         return
                     }
                     self.stopRequest()
@@ -337,11 +268,12 @@ final class VoiceCommands: ObservableObject {
         queue.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
-    private func completeUtterance(isFinal: Bool, transcript: String, source: String) {
-        VoiceCommandDebug.log("Utterance selected for parsing: \(transcript); source=\(source)")
+    private func completeUtterance(isFinal: Bool, finalTranscript: String = "") {
+        let selected = transcript.selected(final: finalTranscript)
+        VoiceCommandDebug.log("Utterance selected for parsing: \(selected.text); source=\(selected.source)")
 
         let command = VoiceCommand.recognized(
-            transcript,
+            selected.text,
             isFinal: isFinal,
             utteranceEnded: awaitingFinal
         )
@@ -376,15 +308,13 @@ final class VoiceCommands: ObservableObject {
         renewal = nil
         completionFallback?.cancel()
         completionFallback = nil
-        immediateCommandWorkItem?.cancel()
-        immediateCommandWorkItem = nil
         request?.endAudio()
         task?.cancel()
         task = nil
         request = nil
         boundary = VoiceUtteranceBoundary()
         awaitingFinal = false
-        latestTranscript = ""
+        transcript = VoiceTranscript()
         audioBuffersReceived = 0
         loggedUnsupportedAudio = false
     }

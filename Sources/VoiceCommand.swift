@@ -1,5 +1,21 @@
 import Foundation
 
+struct VoiceTranscript {
+    private(set) var latestPartial = ""
+
+    mutating func retainPartial(_ text: String) {
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            latestPartial = text
+        }
+    }
+
+    func selected(final: String) -> (text: String, source: String) {
+        final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? (latestPartial, "partial-fallback")
+            : (final, "final")
+    }
+}
+
 enum VoiceCommand: Equatable {
     case start(Int)
     case stop

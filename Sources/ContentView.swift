@@ -6,6 +6,7 @@ struct ContentView: View {
     @StateObject private var recordingSession = RecordingSession()
     @StateObject private var licenseManager = LicenseManager()
     @StateObject private var countdownSpeaker = CountdownSpeaker()
+    @StateObject private var durationSpeaker = CountdownSpeaker()
     @AppStorage("voiceCommandsEnabled") private var voiceCommandsEnabled = false
     @State private var cameraScreenActive = false
 
@@ -36,6 +37,8 @@ struct ContentView: View {
     @State private var countdownSeconds = 0
     @State private var countdownRemaining: Int?
     @State private var countdownTask: Task<Void, Never>?
+    @State private var durationWarningTask: Task<Void, Never>?
+    @State private var durationWarningActive = false
 
     var body: some View {
         Group {
@@ -92,16 +95,20 @@ struct ContentView: View {
                 cameraScreenActive = false
                 updateVoiceListening()
                 cancelCountdown()
+                cancelDurationWarning()
             }
             .onDisappear {
                 cameraScreenActive = false
                 recordingSession.voiceCommands.setListening(false)
                 recordingSession.voiceCommands.onCommand = nil
                 cancelCountdown()
+                cancelDurationWarning()
             }
             .onChange(of: voiceCommandsEnabled) { updateVoiceListening() }
             .onChange(of: countdownRemaining) { updateVoiceListening() }
             .onChange(of: recordingSession.isFinishing) { updateVoiceListening() }
+            .onChange(of: recordingSession.durationRemainingSeconds) { updateDurationWarning() }
+            .onChange(of: recordingSession.state) { updateDurationWarning() }
             .onReceive(
                 NotificationCenter.default.publisher(
                     for: UIApplication.willEnterForegroundNotification
@@ -306,6 +313,10 @@ struct ContentView: View {
                 .frame(width: 9, height: 9)
 
             Text(timerText)
+            if let remaining = recordingSession.durationRemainingSeconds {
+                Text(String(format: "−%02d:%02d", remaining / 60, remaining % 60))
+                    .accessibilityLabel("\(remaining) seconds remaining")
+            }
         }
         .font(
             .system(
@@ -689,8 +700,39 @@ struct ContentView: View {
     @MainActor
     private func updateVoiceListening() {
         recordingSession.voiceCommands.setListening(
-            voiceCommandsEnabled && cameraScreenActive && countdownRemaining == nil && !recordingSession.isFinishing
+            voiceCommandsEnabled && cameraScreenActive && countdownRemaining == nil &&
+                !recordingSession.isFinishing && !durationWarningActive
         )
+    }
+
+    @MainActor
+    private func updateDurationWarning() {
+        cancelDurationWarning(resumeListening: false)
+        guard cameraScreenActive, recordingSession.state == .recording,
+              let remaining = recordingSession.durationRemainingSeconds,
+              let phrase = RecordingDuration.announcement(remaining: remaining) else {
+            updateVoiceListening()
+            return
+        }
+
+        durationWarningActive = true
+        recordingSession.voiceCommands.suspend(reason: "recording duration warning")
+        durationWarningTask = Task { @MainActor in
+            _ = await durationSpeaker.speak(phrase, rate: 0.6)
+            guard !Task.isCancelled else { return }
+            durationWarningActive = false
+            durationWarningTask = nil
+            updateVoiceListening()
+        }
+    }
+
+    @MainActor
+    private func cancelDurationWarning(resumeListening: Bool = true) {
+        durationWarningTask?.cancel()
+        durationSpeaker.cancel()
+        durationWarningTask = nil
+        durationWarningActive = false
+        if resumeListening { updateVoiceListening() }
     }
 
     @MainActor
@@ -705,8 +747,8 @@ struct ContentView: View {
             VoiceCommandDebug.log("Command rejected: camera screen not active")
             return
         }
-        guard countdownRemaining == nil, !recordingSession.isFinishing else {
-            VoiceCommandDebug.log("Command rejected: countdown or finalization in progress")
+        guard countdownRemaining == nil, !recordingSession.isFinishing, !durationWarningActive else {
+            VoiceCommandDebug.log("Command rejected: countdown, duration warning, or finalization in progress")
             return
         }
         switch command {
@@ -853,9 +895,10 @@ private final class CountdownSpeaker: NSObject, ObservableObject, AVSpeechSynthe
     }
 
     @MainActor
-    func speak(_ text: String) async -> Bool {
+    func speak(_ text: String, rate: Float = AVSpeechUtteranceDefaultSpeechRate) async -> Bool {
         cancel()
         let utterance = AVSpeechUtterance(string: text)
+        utterance.rate = rate
         utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
         currentUtterance = utterance
         return await withCheckedContinuation { continuation in
@@ -946,11 +989,36 @@ private struct SettingsView: View {
     @ObservedObject var voiceCommands: VoiceCommands
     @AppStorage("voiceCommandsEnabled") private var voiceCommandsEnabled = false
     @Environment(\.dismiss) private var dismiss
+    @State private var durationChoice = 0
+    @State private var customDuration = "60"
 
     var body: some View {
         NavigationStack {
             List {
                 Section("Recording") {
+                    Picker("Recording duration", selection: $durationChoice) {
+                        Text("Unlimited").tag(0)
+                        Text("30 seconds").tag(30)
+                        Text("1 minute").tag(60)
+                        Text("2 minutes").tag(120)
+                        Text("Custom").tag(-1)
+                    }
+                    .disabled(session.state != .ready)
+                    .onChange(of: durationChoice) { applyRecordingDuration() }
+                    if durationChoice == -1 {
+                        TextField("Duration in seconds", text: $customDuration)
+                            .keyboardType(.numberPad)
+                            .disabled(session.state != .ready)
+                            .onChange(of: customDuration) { applyRecordingDuration() }
+                        if RecordingDuration.customSeconds(customDuration) == nil {
+                            Text("Enter 1–86,400 whole seconds. The previous duration remains selected until valid.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    Text("Stops automatically after the selected recording time, excluding pauses. The final 10 seconds are spoken aloud and may be heard in recorded audio.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Toggle("Voice Commands", isOn: $voiceCommandsEnabled)
                     if voiceCommandsEnabled {
                         Text(voiceCommands.status)
@@ -995,6 +1063,11 @@ private struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
+            .onAppear {
+                let seconds = session.recordingDurationSeconds
+                customDuration = "\(max(1, seconds == 0 ? 60 : seconds))"
+                durationChoice = [0, 30, 60, 120].contains(seconds) ? seconds : -1
+            }
             .toolbar {
                 ToolbarItem(
                     placement: .confirmationAction
@@ -1004,6 +1077,15 @@ private struct SettingsView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func applyRecordingDuration() {
+        guard session.state == .ready else { return }
+        if durationChoice >= 0 {
+            session.recordingDurationSeconds = durationChoice
+        } else if let seconds = RecordingDuration.customSeconds(customDuration) {
+            session.recordingDurationSeconds = seconds
         }
     }
 }

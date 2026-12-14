@@ -28,6 +28,26 @@ enum VoiceCommandTests {
             precondition(VoiceCommand.recognized("Start recording in \(seconds) seconds", isFinal: true) == .start(seconds))
         }
         precondition(VoiceCommand.recognized("Start recording", isFinal: true) == .start(0))
+        var transcript = VoiceTranscript()
+        for partial in ["Start", "Start record", "Start recording", "", "  \n"] {
+            transcript.retainPartial(partial)
+            precondition(VoiceCommand.recognized(transcript.latestPartial, isFinal: false) == nil)
+        }
+        let fallback = transcript.selected(final: "")
+        precondition(fallback.text == "Start recording" && fallback.source == "partial-fallback")
+        precondition(VoiceCommand.recognized(fallback.text, isFinal: true) == .start(0))
+        let preferredFinal = transcript.selected(final: "Stop recording")
+        precondition(preferredFinal.text == "Stop recording" && preferredFinal.source == "final")
+        precondition(VoiceCommand.recognized(preferredFinal.text, isFinal: true) == .stop)
+        for (text, expected) in valid {
+            var partial = VoiceTranscript()
+            partial.retainPartial(text)
+            let selected = partial.selected(final: " \n")
+            precondition(VoiceCommand.recognized(selected.text, isFinal: true) == expected)
+            precondition(VoiceCommand.recognized(selected.text, isFinal: false, utteranceEnded: true) == expected)
+        }
+        transcript = VoiceTranscript()
+        precondition(VoiceCommand.recognized(transcript.selected(final: "").text, isFinal: true) == nil)
         for (text, expected) in valid {
             precondition(VoiceCommand.recognized(text, isFinal: false, utteranceEnded: false) == nil)
             precondition(VoiceCommand.recognized(text, isFinal: false, utteranceEnded: true) == expected)
@@ -35,11 +55,17 @@ enum VoiceCommandTests {
         precondition(VoiceCommand.recognized("Start recording in", isFinal: false, utteranceEnded: true) == nil)
 
         for seconds in [5, 10] {
+            var countdownTranscript = VoiceTranscript()
             let partials = ["Start", "Start recording", "Start recording in",
                             "Start recording in \(seconds)", "Start recording in \(seconds) seconds"]
             for text in partials {
                 precondition(VoiceCommand.recognized(text, isFinal: false) == nil)
+                countdownTranscript.retainPartial(text)
+                let selected = countdownTranscript.selected(final: "")
+                precondition(VoiceCommand.recognized(selected.text, isFinal: false) == nil)
             }
+            let fallback = countdownTranscript.selected(final: "")
+            precondition(VoiceCommand.recognized(fallback.text, isFinal: true) == .start(seconds))
             let complete = partials.last!
             precondition(VoiceCommand.recognized(complete, isFinal: false, utteranceEnded: true) == .start(seconds))
             precondition(VoiceCommand.recognized(complete, isFinal: true) != .start(0))

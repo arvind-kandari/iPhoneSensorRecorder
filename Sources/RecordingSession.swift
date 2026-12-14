@@ -10,6 +10,8 @@ final class RecordingSession: ObservableObject {
     @Published private(set) var isFinishing = false
     @Published var elapsedTime: TimeInterval = 0
     @Published var audioEnabled = true
+    @Published var recordingDurationSeconds = 0
+    @Published private(set) var durationRemainingSeconds: Int?
     @Published private(set) var currentZoom = 1.0
     @Published private(set) var exposureBias = 0.0
 
@@ -83,6 +85,7 @@ final class RecordingSession: ObservableObject {
 
     private var recordingFiles: RecordingFiles?
     private var timer: Timer?
+    private var activeDurationSeconds = 0
 
     init() {
 
@@ -217,6 +220,10 @@ final class RecordingSession: ObservableObject {
             isRecording = true
             isPaused = false
             elapsedTime = 0
+            activeDurationSeconds = recordingDurationSeconds
+            durationRemainingSeconds = RecordingDuration.remaining(
+                limitSeconds: activeDurationSeconds, elapsed: 0
+            )
 
             setDisplayAwake(true)
 
@@ -266,6 +273,8 @@ final class RecordingSession: ObservableObject {
         }
 
         isFinishing = true
+        activeDurationSeconds = 0
+        durationRemainingSeconds = nil
         voiceCommands.suspend(reason: "recording finalization")
         setDisplayAwake(false)
         sensorManager.stop()
@@ -344,6 +353,20 @@ final class RecordingSession: ObservableObject {
             }
 
             self.elapsedTime += 0.1
+
+            // Use the existing monotonic recording clock, which excludes pauses and the start countdown.
+            if let remaining = RecordingDuration.remaining(
+                limitSeconds: self.activeDurationSeconds,
+                elapsed: self.timeSynchronizer.timestamp()
+            ) {
+                if self.durationRemainingSeconds != remaining {
+                    self.durationRemainingSeconds = remaining
+                }
+                if remaining == 0 { self.stop() }
+            }
+        }
+        if let timer {
+            RunLoop.main.add(timer, forMode: .common)
         }
     }
 }
